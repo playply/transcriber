@@ -34,6 +34,7 @@ REGISTRY_PATH = Path(
 SUPPORTED_EXTENSIONS = {".mp4", ".mp3", ".m4a", ".wav"}
 PROGRESS_PREFIX = "TRANSCRIBER_PROGRESS|"
 UI_ACCESS_TOKEN = os.environ.get("TRANSCRIBER_UI_TOKEN", "").strip()
+COLAB_PROXY_ONLY = os.environ.get("TRANSCRIBER_COLAB_PROXY_ONLY", "0") == "1"
 UI_COOKIE_NAME = "interview_transcriber_session"
 
 _PROGRESS_LOCK = threading.Lock()
@@ -1008,7 +1009,14 @@ def build_ui() -> gr.Blocks:
 
 
 def _authorized_user(request: Request) -> str | None:
-    """Authorize Gradio requests using the short-lived runtime session cookie."""
+    """Authorize Gradio requests.
+
+    In Colab-proxy-only mode, access is already gated by the user's authenticated
+    Colab session and the server is bound to localhost, so no second app token is
+    required. Other exposure modes keep the short-lived runtime cookie check.
+    """
+    if COLAB_PROXY_ONLY:
+        return "transcriber"
     if not UI_ACCESS_TOKEN:
         return None
     cookie = request.cookies.get(UI_COOKIE_NAME, "")
@@ -1018,7 +1026,7 @@ def _authorized_user(request: Request) -> str | None:
 
 
 def _build_server(demo: gr.Blocks) -> FastAPI:
-    if not UI_ACCESS_TOKEN:
+    if not COLAB_PROXY_ONLY and not UI_ACCESS_TOKEN:
         raise RuntimeError(
             "TRANSCRIBER_UI_TOKEN is missing. Restart the Colab launcher."
         )
@@ -1037,8 +1045,9 @@ def _build_server(demo: gr.Blocks) -> FastAPI:
 
     @app.get("/login", include_in_schema=False)
     async def magic_login(token: str | None = None) -> RedirectResponse:
-        if not token or not secrets.compare_digest(token, UI_ACCESS_TOKEN):
-            raise HTTPException(status_code=401, detail="Invalid or expired UI link.")
+        if not COLAB_PROXY_ONLY:
+            if not token or not secrets.compare_digest(token, UI_ACCESS_TOKEN):
+                raise HTTPException(status_code=401, detail="Invalid or expired UI link.")
 
         response = RedirectResponse(url="/app/", status_code=303)
         response.set_cookie(
@@ -1055,9 +1064,10 @@ def _build_server(demo: gr.Blocks) -> FastAPI:
 
     @app.get("/progress", include_in_schema=False)
     async def progress_state(request: Request) -> HTMLResponse:
-        cookie = request.cookies.get(UI_COOKIE_NAME, "")
-        if not cookie or not secrets.compare_digest(cookie, UI_ACCESS_TOKEN):
-            raise HTTPException(status_code=401, detail="Unauthorized.")
+        if not COLAB_PROXY_ONLY:
+            cookie = request.cookies.get(UI_COOKIE_NAME, "")
+            if not cookie or not secrets.compare_digest(cookie, UI_ACCESS_TOKEN):
+                raise HTTPException(status_code=401, detail="Unauthorized.")
         return HTMLResponse(
             _progress_html(),
             headers={"Cache-Control": "no-store"},
