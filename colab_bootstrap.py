@@ -19,7 +19,7 @@ from google.colab import drive, output, userdata
 from google.colab.output import eval_js
 from IPython.display import HTML, display
 
-LAUNCHER_BUILD = "bootstrap-v15"
+LAUNCHER_BUILD = "bootstrap-v16"
 REPO_URL = "https://github.com/playply/transcriber.git"
 REPO_DIR = Path("/content/transcriber")
 REPO_REF = os.environ.get("TRANSCRIBER_REPO_REF", "main").strip() or "main"
@@ -305,47 +305,14 @@ for candidate_port in range(7860, 7871):
 if ui_port is None:
     raise RuntimeError("No free local port available for the Gradio UI (7860-7870).")
 
-# Colab's authenticated port proxy is currently unreliable for this Gradio app,
-# so use a temporary Cloudflare Quick Tunnel. It exists only for this runtime.
-CLOUDFLARED_VERSION = "2026.9.1"
-CLOUDFLARED_SHA256 = "03f1f25d1cc93b9ad6c60569d44060bc4f17ed97075760ed8cfca4b12dcd68cc"
-cloudflared_path = Path(f"/content/cloudflared-{CLOUDFLARED_VERSION}")
-cloudflared_available = cloudflared_path.exists()
-if not cloudflared_available:
-    print("Preparing temporary UI tunnel...", flush=True)
-    download_url = (
-        "https://github.com/cloudflare/cloudflared/releases/download/"
-        f"{CLOUDFLARED_VERSION}/cloudflared-linux-amd64"
-    )
-    try:
-        urllib.request.urlretrieve(download_url, cloudflared_path)
-        digest = hashlib.sha256(cloudflared_path.read_bytes()).hexdigest()
-        if digest != CLOUDFLARED_SHA256:
-            cloudflared_path.unlink(missing_ok=True)
-            raise RuntimeError("cloudflared checksum verification failed.")
-        cloudflared_path.chmod(0o755)
-        cloudflared_available = True
-    except Exception as exc:
-        cloudflared_path.unlink(missing_ok=True)
-        cloudflared_available = False
-        print(
-            "⚠ Cloudflare tunnel binary unavailable; continuing with authenticated "
-            f"Colab proxy only. Details: {exc}",
-            flush=True,
-        )
-
-subprocess.run(
-    ["pkill", "-f", "cloudflared.*tunnel.*--url"],
-    check=False,
-    stdout=subprocess.DEVNULL,
-    stderr=subprocess.DEVNULL,
-)
-
+# Use Colab's authenticated localhost proxy only. The UI is embedded in the
+# notebook output; no public tunnel or second app-level login token is needed.
 env = os.environ.copy()
 env["HF_TOKEN"] = hf_token
 env["TRANSCRIBER_DRIVE_ROOT"] = "/content/drive/MyDrive"
 ui_access_token = secrets.token_urlsafe(32)
 env["TRANSCRIBER_UI_TOKEN"] = ui_access_token
+env["TRANSCRIBER_COLAB_PROXY_ONLY"] = "1"
 env["TRANSCRIBER_APP_PYTHON"] = sys.executable
 env["TRANSCRIBER_GPU_AVAILABLE"] = "1" if gpu_available else "0"
 env["TRANSCRIBER_REPO_HEAD"] = repo_head
@@ -373,105 +340,29 @@ colab_proxy_url = None
 ui_link_presented = False
 for line in ui_process.stdout:
     print(line, end="", flush=True)
-    if tunnel_process is None and line.startswith("TRANSCRIBER_UI_READY|"):
+    if line.startswith("TRANSCRIBER_UI_READY|"):
         try:
             colab_proxy_url = eval_js(f"google.colab.kernel.proxyPort({ui_port})")
-            print("✓ Colab proxy URL prepared as fallback", flush=True)
+            print("✓ Authenticated Colab UI ready", flush=True)
         except Exception as exc:
+            colab_proxy_url = None
             print(f"Colab proxy URL unavailable: {exc}", flush=True)
 
-        tunnel_url = None
-        if cloudflared_available:
-            print("Starting temporary Cloudflare tunnel...", flush=True)
-            tunnel_log_path = Path("/content/interview-transcriber-cloudflared.log")
-            tunnel_log_handle = tunnel_log_path.open("w", encoding="utf-8")
-            tunnel_process = subprocess.Popen(
-                [
-                    str(cloudflared_path),
-                    "tunnel",
-                    "--url",
-                    f"http://127.0.0.1:{ui_port}",
-                    "--no-autoupdate",
-                ],
-                stdout=tunnel_log_handle,
-                stderr=subprocess.STDOUT,
-                text=True,
+        try:
+            output.serve_kernel_port_as_iframe(
+                ui_port,
+                path="/app/",
+                height="900",
             )
-
-            deadline = time.time() + 30
-            url_pattern = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com")
-            while time.time() < deadline:
-                if tunnel_process.poll() is not None:
-                    break
-                if tunnel_log_path.exists():
-                    tunnel_text = tunnel_log_path.read_text(
-                        encoding="utf-8", errors="replace"
-                    )
-                    match = url_pattern.search(tunnel_text)
-                    if match:
-                        tunnel_url = match.group(0)
-                        break
-                time.sleep(0.5)
-
-        if colab_proxy_url:
-            print("✓ Authenticated Colab UI ready", flush=True)
-            _present_ui_link(
-                colab_proxy_url,
-                ui_access_token,
-                label="Open Interview Transcriber",
-                auto_open=True,
-            )
-            try:
-                output.serve_kernel_port_as_iframe(
-                    ui_port,
-                    path=f"/login?token={ui_access_token}",
-                    height="900",
-                )
-                print(
-                    "✓ Embedded Interview Transcriber displayed below the cell",
-                    flush=True,
-                )
-            except Exception as exc:
-                print(
-                    "⚠ Embedded Colab UI unavailable; use the link above instead. "
-                    f"Details: {exc}",
-                    flush=True,
-                )
-            ui_link_presented = True
-
-        if tunnel_url is not None:
-            print("✓ Cloudflare fallback tunnel ready", flush=True)
-            _present_ui_link(
-                tunnel_url,
-                ui_access_token,
-                label="Open Interview Transcriber — Cloudflare fallback",
-                auto_open=False,
-            )
-            ui_link_presented = True
-        else:
-            if tunnel_process is not None and tunnel_process.poll() is None:
-                tunnel_process.terminate()
-            if cloudflared_available:
-                print(
-                    "⚠ Cloudflare fallback tunnel did not start. "
-                    "The Colab UI remains the primary access path.",
-                    flush=True,
-                )
-                print(
-                    "Cloudflare diagnostics: /content/interview-transcriber-cloudflared.log",
-                    flush=True,
-                )
-            else:
-                print(
-                    "⚠ Cloudflare fallback unavailable. "
-                    "Using the authenticated Colab UI only.",
-                    flush=True,
-                )
-
-        if not ui_link_presented:
             print(
-                "No external UI URL could be prepared. Restart the START cell; "
-                "the local Gradio server is still running for diagnostics.",
+                "✓ Interview Transcriber displayed below the START cell",
+                flush=True,
+            )
+            ui_link_presented = True
+        except Exception as exc:
+            print(
+                "Embedded Colab UI unavailable. Restart the START cell. "
+                f"Details: {exc}",
                 flush=True,
             )
 
